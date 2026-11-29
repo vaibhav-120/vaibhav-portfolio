@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -80,6 +81,8 @@ class NoModelAvailable(Exception):
 # the TLS connection to Groq doesn't have to be set up again for every question.
 _client: httpx.AsyncClient | None = None
 _client_loop: asyncio.AbstractEventLoop | None = None
+_api_key_index = 0
+_api_key_lock = threading.Lock()
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -100,6 +103,19 @@ async def warm_connection() -> None:
         await _get_client().head("https://api.groq.com/", timeout=3.0)
     except Exception:
         pass
+
+
+def _configured_api_keys() -> list[str]:
+    raw = os.environ.get("GROQ_API_KEYS") or os.environ.get("GROQ_API_KEY", "")
+    return list(dict.fromkeys(key.strip() for key in raw.split(",") if key.strip()))
+
+
+def _next_api_key(keys: list[str]) -> str:
+    global _api_key_index
+    with _api_key_lock:
+        key = keys[_api_key_index % len(keys)]
+        _api_key_index += 1
+        return key
 
 
 def build_messages(question: str, history: list[dict]) -> list[dict]:
@@ -135,45 +151,46 @@ def _payload(model: str, messages: list[dict]) -> dict:
 async def stream_tokens(messages: list[dict]) -> AsyncIterator[tuple[str, str]]:
     """Yield (model, text_delta). Falls back to the next model on rate limits or errors
     that happen before any text was produced."""
-    api_key = os.environ.get("GROQ_API_KEY")
-    if not api_key:
-        print("[agent] GROQ_API_KEY is not set", file=sys.stderr, flush=True)
-        raise NoModelAvailable("GROQ_API_KEY is not set")
+    api_keys = _configured_api_keys()
+    if not api_keys:
+        print("[agent] no Groq API key is configured", file=sys.stderr, flush=True)
+        raise NoModelAvailable("No Groq API key is configured")
 
-    headers = {"Authorization": f"Bearer {api_key}"}
     client = _get_client()
     for model in MODELS:
-        produced = False
-        try:
-            async with client.stream(
-                "POST", GROQ_URL, headers=headers, json=_payload(model, messages)
-            ) as resp:
-                if resp.status_code != 200:
-                    # 429 rate limit, 400 unsupported param, 5xx: log and try the next model.
-                    body = (await resp.aread()).decode(errors="replace")[:300]
-                    print(f"[agent] {model} -> HTTP {resp.status_code}: {body}", file=sys.stderr, flush=True)
-                    continue
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    data = line[6:].strip()
-                    if data == "[DONE]":
+        for _ in range(len(api_keys)):
+            produced = False
+            headers = {"Authorization": f"Bearer {_next_api_key(api_keys)}"}
+            try:
+                async with client.stream(
+                    "POST", GROQ_URL, headers=headers, json=_payload(model, messages)
+                ) as resp:
+                    if resp.status_code != 200:
+                        body = (await resp.aread()).decode(errors="replace")[:300]
+                        print(f"[agent] {model} -> HTTP {resp.status_code}: {body}", file=sys.stderr, flush=True)
+                        if resp.status_code in (401, 403, 408, 425, 429) or resp.status_code >= 500:
+                            continue
                         break
-                    try:
-                        chunk = json.loads(data)
-                        delta = chunk["choices"][0]["delta"].get("content") or ""
-                    except (ValueError, KeyError, IndexError):
-                        continue
-                    if delta:
-                        produced = True
-                        yield model, delta
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = line[6:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                            delta = chunk["choices"][0]["delta"].get("content") or ""
+                        except (ValueError, KeyError, IndexError):
+                            continue
+                        if delta:
+                            produced = True
+                            yield model, delta
+                    if produced:
+                        return
+            except httpx.HTTPError as e:
+                print(f"[agent] {model} -> {type(e).__name__}: {e}", file=sys.stderr, flush=True)
                 if produced:
-                    return
-        except httpx.HTTPError as e:
-            print(f"[agent] {model} -> {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-            if produced:
-                return  # Cut off mid-answer: keep what was said.
-            continue
+                    return  # Cut off mid-answer: keep what was said.
     raise NoModelAvailable("All models failed or are rate-limited")
 
 

@@ -1,7 +1,7 @@
 ---
 // Voice-only "Ask about my work" agent.
 // Once started, it keeps listening and answering until the visitor presses Stop.
-// Speaking over the agent interrupts it immediately (barge-in).
+// The agent finishes each answer before listening for the next question.
 ---
 <section id="ask" class="ask" aria-labelledby="ask-title" data-state="idle">
   <div class="stage">
@@ -75,7 +75,6 @@
   .log :global(.q.interim) { opacity: .65; }
   .log :global(.a) { align-self: flex-start; background: var(--surface-2); border-bottom-left-radius: 4px; }
   .log :global(.a.pending::after) { content: '…'; color: var(--muted); }
-  .log :global(.a.cut::after) { content: ' —'; color: var(--muted); }
   .log :global(.a.error) { color: var(--muted); }
 </style>
 

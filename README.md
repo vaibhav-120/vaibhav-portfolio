@@ -20,7 +20,7 @@ One-time setup:
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt python-dotenv
-cp .env.example .env             # then put your Groq key in .env
+cp .env.example .env             # then add one or more comma-separated Groq keys
 sh scripts/download-voice.sh     # Piper voice, ~60 MB (Windows: run in Git Bash)
 ```
 
@@ -114,7 +114,7 @@ Browser ←── audio, played in order ── /api/tts (FastAPI + Piper, its o
 - **Browser support:** voice input needs the Web Speech API, available in Chrome, Edge, and Safari. In other browsers the panel explains this instead of starting.
 
 - **Turning it on for the live site:** set `askAgentEnabled: true` in `src/data/profile.ts` once you're happy with it locally.
-- **Keys and secrets:** `GROQ_API_KEY` lives only in `.env` (local, never committed) and in Vercel's environment variables. It never reaches the browser.
+- **Keys and secrets:** `GROQ_API_KEY` accepts comma-separated keys; alternatively set `GROQ_API_KEYS`. Keys rotate round-robin per running function instance. Keep them only in local `.env` or Vercel environment variables; they never reach the browser. Groq may still apply shared organization-level rate limits across keys.
 - **Client names:** put every name the agent must never say in `BLOCKED_TERMS`, comma-separated. Any sentence containing one is replaced before it leaves the server. This is a backstop: the real protection is that `knowledge.md` contains no client names.
 - **Knowledge:** `api/_data/knowledge.md` is the agent's entire world. Edit it when your site changes, and keep it short, since every question sends the whole file to Groq.
 - **Free-tier limits:** Groq's limits are the hard ceiling. When they're hit, the agent falls back to the next model, then replies with a "try again or message me on LinkedIn" line. There's no card on the account, so there's no bill. Each visitor is also limited to 20 questions per 10 minutes (`RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW`).
