@@ -380,10 +380,16 @@ async def transcribe(wav: bytes) -> tuple[str, str]:
     if len(audio) < SAMPLE_RATE // 10 or float(abs(audio).max()) < 0.01:
         return "", "none"  # under 0.1 s, or silence
 
+    peak = float(abs(audio).max())
+    if peak < 0.5:
+        # The phone's automatic gain is still ramping up on the first words, so they arrive
+        # quiet; Moonshine misses quiet short words ("Hi": 1 of 12 heard) but not loud ones.
+        audio = (audio * (0.9 / peak)).astype(audio.dtype)
+
     def done(text: str, engine: str, started: float) -> tuple[str, str]:
         # Clip length and loudness, never the words, so "it didn't hear me" can be diagnosed from the logs.
         _log(
-            f"{len(audio) / SAMPLE_RATE:.2f}s clip, peak {float(abs(audio).max()):.2f} -> "
+            f"{len(audio) / SAMPLE_RATE:.2f}s clip, peak {peak:.2f} -> "
             f"{len(text)} chars via {engine} in {round((time.perf_counter() - started) * 1000)} ms"
         )
         return text, engine

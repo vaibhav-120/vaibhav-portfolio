@@ -267,14 +267,34 @@
     // ---- Start / stop --------------------------------------------------------
     toggle.addEventListener('click', () => (state === 'idle' ? start() : stop()));
 
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+    // Resolves true only once the server says its speech model is loaded (a cold server
+    // takes a few seconds); asks again if it isn't. False if it never becomes ready.
+    async function waitForSpeechModel(): Promise<boolean> {
+      const deadline = performance.now() + 25000;
+      while (performance.now() < deadline) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 12000);
+        try {
+          const r = await fetch('/api/stt', { signal: ctl.signal });
+          if (r.ok && (await r.json()).ready === true) return true;
+        } catch { /* try again */ } finally {
+          clearTimeout(timer);
+        }
+        await sleep(700);
+      }
+      return false;
+    }
+
     function warmUp() {
-      // Wake the conversation function and its Groq and speech-to-text connections,
-      // and load the voice, while the visitor gets ready to talk.
+      // Wake the conversation function and its Groq connection, load the voice, and load
+      // the speech model, while the visitor sees "Getting ready".
       fetch('/api/health?warm=1').catch(() => {});
-      // Loads the speech model so the first question isn't slow. start() waits for it.
-      const sttReady = fetch('/api/stt').then(() => {}, () => {});
+      const sttReady = waitForSpeechModel();
+      let voiceReady: Promise<void> = Promise.resolve();
       if (SERVER_VOICE && serverVoiceOk !== true) {
-        fetch('/api/tts')
+        voiceReady = fetch('/api/tts')
           .then((r) => r.json())
           .then((d) => { serverVoiceOk = !!d.voice; })
           .catch(() => { serverVoiceOk = false; });
@@ -285,7 +305,7 @@
         u.volume = 0;
         speechSynthesis.speak(u);
       }
-      return sttReady;
+      return { sttReady, voiceReady };
     }
 
     async function start() {
@@ -297,7 +317,7 @@
       toggleLabel.textContent = 'Starting…';
       stateLabel.classList.add('getting-ready');
       scheduleDraw();
-      const sttReady = warmUp();
+      const { sttReady } = warmUp();
       try {
         audioCtx = audioCtx || new AudioCtor();
         if (audioCtx.state === 'suspended') await audioCtx.resume();
@@ -317,11 +337,12 @@
         micAnalyser.fftSize = 512;
         micSource.connect(micAnalyser);
         await startCapture(micSource);
-        // Don't say "Listening" until the speech model is loaded (a cold server takes a few
-        // seconds), or the first word spoken is lost or answered slowly.
-        await Promise.race([sttReady, new Promise((r) => setTimeout(r, 6000))]);
-        // The mic's first moments hold a start-up pop and a quiet, still-adjusting level.
-        await new Promise((r) => setTimeout(r, 700));
+        // Show "Listening" only once the server's speech model is loaded.
+        if (!(await sttReady)) {
+          const e = new Error('speech model not ready');
+          e.name = 'SpeechNotReady';
+          throw e;
+        }
         preroll = []; prerollLen = 0; captured = null; noiseFloor = 0.02;
       } catch (err: any) {
         starting = false;
@@ -332,7 +353,9 @@
         const name = err?.name as string | undefined;
         cleanupMic();
         status.textContent =
-          name === 'NotAllowedError' || name === 'SecurityError'
+          name === 'SpeechNotReady'
+            ? 'The voice service isn’t responding right now. Please try again in a moment.'
+            : name === 'NotAllowedError' || name === 'SecurityError'
             ? 'Microphone access is blocked. Allow it in your browser settings and try again.'
             : name === 'NotFoundError'
               ? 'No microphone was found on this device.'
