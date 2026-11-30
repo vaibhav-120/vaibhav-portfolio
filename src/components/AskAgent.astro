@@ -44,6 +44,8 @@
   .orb { width: 100%; height: 100%; display: block; }
 
   .state { font-weight: 620; font-size: 1.05rem; min-height: 1.6em; }
+  .state.getting-ready::after { content: ''; display: inline-block; width: 1.2em; text-align: left; animation: ready-dots 1.2s steps(4, end) infinite; }
+  @keyframes ready-dots { 0% { content: ''; } 25% { content: '.'; } 50% { content: '..'; } 75%, 100% { content: '...'; } }
   .status { font-size: .85rem; color: var(--muted); min-height: 1.4em; max-width: 40ch; }
   .status :global(strong) { color: var(--accent-ink); font-weight: 620; }
 
@@ -180,19 +182,21 @@
     // e.g. ?silence=900&gate=0.12&voice=browser
     const params = new URLSearchParams(location.search);
     const VAD_SILENCE_MS = Number(params.get('silence')) || 500; // quiet this long = question finished
-    const TAIL_KEEP_MS = 150; // silence kept after the last word; the rest of the pause is trimmed off the clip
-    const VAD_GATE = Number(params.get('gate')) || 0.08; // mic level that counts as speech
+    const TAIL_KEEP_MS = 250; // quiet kept after the last loud moment (short words need some); the rest of the pause is trimmed off the clip
+    const VAD_GATE = Number(params.get('gate')) || 0.08; // mic level that counts as speech; raise it in a noisy room
     const SERVER_VOICE = params.get('voice') !== 'browser'; // Piper via /api/tts
+    const DEBUG = params.has('debug'); // shows what the mic and recognizer are doing, for testing on a phone
     const TTS_TIMEOUT_MS = 4000;
     const STT_TIMEOUT_MS = 12000;
     const STT_RATE = 16000; // sample rate sent to /api/stt
     const PREROLL_MS = 400; // audio kept from before the first loud moment, so no words are clipped
-    const MIN_SPEECH_MS = 350; // shorter sounds (a cough, a tap) are never sent
+    const MIN_SPEECH_MS = 100; // from first to last loud moment. Short words ("Hi", "Okay") are only ~150 ms above the gate; a tap or click is shorter
     const MAX_QUESTION_MS = 20000;
     const ECHO_WINDOW_MS = 2500; // just after the agent stops, its own voice may be on the mic
 
     // ---- Conversation state ------------------------------------------------
     let state: State = 'idle';
+    let starting = false; // mic and speech model are getting ready; the visitor can't speak yet
     const history: Turn[] = [];
     let userBubble: HTMLLIElement | null = null;
     let turnId = 0;
@@ -208,13 +212,14 @@
     let lastVoiceAt = 0; // last moment the mic level showed speech
     let noiseFloor = 0.02;
     let vadTimer = 0;
-    let lastTickAt = 0;
     let preroll: Float32Array[] = []; // the most recent audio while waiting for speech
     let prerollLen = 0;
     let captured: Float32Array[] | null = null; // audio of the question being spoken
     let questionStartedAt = 0;
-    let voicedMs = 0;
     let transcribing = false;
+    let lastClip = 'no question yet';
+    let debugEl: HTMLPreElement | null = null;
+    let debugAt = 0;
     let sttController: AbortController | null = null;
 
     // ---- Audio -------------------------------------------------------------
@@ -266,7 +271,8 @@
       // Wake the conversation function and its Groq and speech-to-text connections,
       // and load the voice, while the visitor gets ready to talk.
       fetch('/api/health?warm=1').catch(() => {});
-      fetch('/api/stt').catch(() => {}); // loads the speech model so the first question isn't slow
+      // Loads the speech model so the first question isn't slow. start() waits for it.
+      const sttReady = fetch('/api/stt').then(() => {}, () => {});
       if (SERVER_VOICE && serverVoiceOk !== true) {
         fetch('/api/tts')
           .then((r) => r.json())
@@ -279,12 +285,19 @@
         u.volume = 0;
         speechSynthesis.speak(u);
       }
+      return sttReady;
     }
 
     async function start() {
       if (!AudioCtor) return;
       status.textContent = '';
-      warmUp();
+      starting = true;
+      toggle.disabled = true; // ignore clicks until the microphone and speech model are ready
+      stateLabel.textContent = 'Getting ready';
+      toggleLabel.textContent = 'Starting…';
+      stateLabel.classList.add('getting-ready');
+      scheduleDraw();
+      const sttReady = warmUp();
       try {
         audioCtx = audioCtx || new AudioCtor();
         if (audioCtx.state === 'suspended') await audioCtx.resume();
@@ -304,7 +317,18 @@
         micAnalyser.fftSize = 512;
         micSource.connect(micAnalyser);
         await startCapture(micSource);
+        // Don't say "Listening" until the speech model is loaded (a cold server takes a few
+        // seconds), or the first word spoken is lost or answered slowly.
+        await Promise.race([sttReady, new Promise((r) => setTimeout(r, 6000))]);
+        // The mic's first moments hold a start-up pop and a quiet, still-adjusting level.
+        await new Promise((r) => setTimeout(r, 700));
+        preroll = []; prerollLen = 0; captured = null; noiseFloor = 0.02;
       } catch (err: any) {
+        starting = false;
+        stateLabel.classList.remove('getting-ready');
+        toggleLabel.textContent = 'Start conversation';
+        toggle.disabled = false;
+        stateLabel.textContent = labels.idle;
         const name = err?.name as string | undefined;
         cleanupMic();
         status.textContent =
@@ -315,7 +339,9 @@
               : `Couldn’t start the microphone${name ? ` (${name})` : ''}. Please try again.`;
         return;
       }
-      lastTickAt = performance.now();
+      starting = false;
+      stateLabel.classList.remove('getting-ready');
+      toggle.disabled = false;
       setState('listening');
       vadTimer = window.setInterval(vadTick, 50);
     }
@@ -350,7 +376,6 @@
       captured = null;
       preroll = [];
       prerollLen = 0;
-      voicedMs = 0;
     }
 
     // Don't keep the mic open in a background tab.
@@ -417,25 +442,38 @@
       }
     }
 
+    function showDebug(now: number, lvl: number, threshold: number) {
+      if (!DEBUG || now - debugAt < 200) return;
+      debugAt = now;
+      if (!debugEl) {
+        debugEl = document.createElement('pre');
+        debugEl.style.cssText = 'text-align:left;font-size:.72rem;white-space:pre-wrap;margin-top:.6rem;color:var(--muted)';
+        root.querySelector('.hint')?.after(debugEl);
+      }
+      debugEl.textContent =
+        `state ${state} | ${captured ? `capturing ${Math.round(lastVoiceAt - questionStartedAt)} ms` : 'waiting for speech'}\n` +
+        `mic level ${lvl.toFixed(3)} | needs > ${threshold.toFixed(3)} | noise floor ${noiseFloor.toFixed(3)} | sample rate ${audioCtx?.sampleRate}\n` +
+        `last question: ${lastClip}`;
+    }
+
     function vadTick() {
       const now = performance.now();
-      const dt = Math.min(now - lastTickAt, 200);
-      lastTickAt = now;
       const lvl = level(micAnalyser);
       // Adaptive noise floor: drops quickly, rises slowly.
       noiseFloor = lvl < noiseFloor ? noiseFloor * 0.8 + lvl * 0.2 : noiseFloor * 0.998 + lvl * 0.002;
-      const loud = lvl > Math.max(VAD_GATE, noiseFloor * 3);
+      const threshold = Math.max(VAD_GATE, noiseFloor * 3);
+      const loud = lvl > threshold;
       if (loud) lastVoiceAt = now;
+      showDebug(now, lvl, threshold);
       if (state !== 'listening') return;
 
       if (!captured) {
         if (loud && now - agentEndedAt > 300) beginQuestion(now);
         return;
       }
-      if (loud) {
-        voicedMs += dt;
-        if (voicedMs >= 200 && !userBubble) showUserBubble('…');
-      }
+      // Speech so far: first to last loud moment. (Adding up only the loud ticks undercounts
+      // short words, which have gaps between their sounds.)
+      if (lastVoiceAt - questionStartedAt >= 200 && !userBubble) showUserBubble('…');
       if (now - lastVoiceAt >= VAD_SILENCE_MS || now - questionStartedAt >= MAX_QUESTION_MS) endQuestion();
     }
 
@@ -444,18 +482,16 @@
       preroll = [];
       prerollLen = 0;
       questionStartedAt = now;
-      voicedMs = 0;
       status.textContent = '';
     }
 
     function endQuestion() {
       const chunks = captured;
-      const voiced = voicedMs;
+      const spokeFor = lastVoiceAt - questionStartedAt;
       captured = null;
-      voicedMs = 0;
       if (!chunks) return;
-      if (voiced < MIN_SPEECH_MS) {
-        finishUserBubble(true); // a cough or a tap, not a question
+      if (spokeFor < MIN_SPEECH_MS) {
+        finishUserBubble(true); // a tap or a click, not a question
         return;
       }
       void transcribe(chunks, Math.max(0, performance.now() - lastVoiceAt - TAIL_KEEP_MS));
@@ -529,6 +565,11 @@
         const cut = Math.round((trimTailMs / 1000) * audioCtx!.sampleRate);
         if (cut > 0 && pcm.length - cut > audioCtx!.sampleRate * 0.3) pcm = pcm.subarray(0, pcm.length - cut);
         const { samples, rate } = downsample(pcm, audioCtx!.sampleRate, STT_RATE);
+        if (DEBUG) {
+          let peak = 0;
+          for (let i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
+          lastClip = `${(samples.length / rate).toFixed(2)} s sent, peak ${peak.toFixed(2)}, waiting for the server…`;
+        }
         const res = await fetch('/api/stt', {
           method: 'POST',
           headers: { 'Content-Type': 'audio/wav' },
@@ -540,7 +581,9 @@
         if (res.status >= 500) return giveUp('Voice input isn’t available right now. You can reach Vaibhav on LinkedIn.');
         if (!res.ok) return backToListening('That recording couldn’t be processed. Please try again.');
 
-        const text = String((await res.json()).text || '').trim().slice(0, 500);
+        const reply = await res.json();
+        const text = String(reply.text || '').trim().slice(0, 500);
+        if (DEBUG) lastClip = lastClip.replace('waiting for the server…', `heard "${text}" (${reply.engine}, ${reply.ms} ms)`);
         if (myTurn !== turnId) return;
         if (!text) return backToListening('I didn’t catch that. Please try again.');
         if (startedAt - agentEndedAt < ECHO_WINDOW_MS && looksLikeEcho(text)) return backToListening();
@@ -850,6 +893,7 @@
       c.setTransform(dpr, 0, 0, dpr, 0, 0);
       c.clearRect(0, 0, size, size);
 
+      const busy = state === 'thinking' || starting;
       const still = reduceMotion.matches;
       const t = still ? 0 : now / 1000;
 
@@ -857,14 +901,14 @@
       if (state === 'listening') target = level(micAnalyser);
       else if (state === 'speaking') {
         target = sources.length ? level(outAnalyser) : 0.3 + 0.2 * Math.sin(t * 7) * Math.sin(t * 2.4);
-      } else if (state === 'thinking') target = 0.18;
+      } else if (busy) target = 0.18;
       else target = 0.045 + 0.025 * Math.sin(t * 1.1);
       if (still) target = state === 'idle' ? 0 : 0.12;
       smooth += (target - smooth) * 0.18;
 
       const cx = size / 2;
       const active = state === 'listening' || state === 'speaking';
-      const energy = active ? smooth : state === 'thinking' ? 0.2 : 0.06 + 0.02 * Math.sin(t);
+      const energy = active ? smooth : busy ? 0.2 : 0.06 + 0.02 * Math.sin(t);
       const coreRadius = size * 0.22 * (1 + energy * 0.08);
       const haloRadius = coreRadius * (1.65 + energy * 0.55);
 
@@ -877,7 +921,7 @@
       c.arc(cx, cx, haloRadius, 0, Math.PI * 2);
       c.fill();
 
-      const ringRotation = state === 'thinking' ? t * 0.9 : active ? t * 0.16 : t * 0.035;
+      const ringRotation = busy ? t * 0.9 : active ? t * 0.16 : t * 0.035;
       for (const [index, ring] of rings.entries()) {
         c.save();
         c.translate(cx, cx);
@@ -903,7 +947,7 @@
       // Radial bars respond to microphone and assistant audio energy.
       for (let i = 0; i < barAngles.length; i++) {
         const angle = barAngles[i];
-        const variation = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(i * 2.1 + t * (state === 'thinking' ? 1.2 : 3.2)));
+        const variation = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(i * 2.1 + t * (busy ? 1.2 : 3.2)));
         const length = size * (0.006 + energy * 0.05) * variation;
         const inner = coreRadius * 1.14;
         const outer = inner + length;

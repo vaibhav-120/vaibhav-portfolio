@@ -184,6 +184,54 @@ class _Moonshine:
         return self._decode(tokens)
 
 
+# Moonshine is erratic on very short clips ("Hi", "Stop", a quick "Hello"): whether it
+# answers depends on how much quiet surrounds the word, and no single amount works for
+# every word. When it returns nothing for a short clip that clearly holds speech, try
+# these (lead, tail) amounts of surrounding quiet, in seconds, and keep the first answer.
+_RETRY_SHAPES = [(0.0, 0.2), (0.1, 0.1), (0.0, 0.3), (0.2, 0.0), (0.1, 0.2), (0.0, 0.1), (0.05, 0.25), (0.3, 0.1)]
+_RETRY_MAX_SECONDS = 3.0
+
+
+def _speech_bounds(np, audio):
+    """(start, end, noise_rms) of the speech in a clip, from 10 ms energy windows, or None."""
+    win = SAMPLE_RATE // 100
+    rms = np.sqrt(np.convolve(audio**2, np.ones(win, np.float32) / win, "same"))
+    floor = float(np.percentile(rms, 20))
+    active = np.where(rms > max(0.02, floor * 4))[0]
+    if len(active) < 8:  # under ~80 ms of sound: a tap or a click, not a word
+        return None
+    return int(active.min()), int(active.max()), floor
+
+
+def _recognize(engine: _Moonshine, audio) -> str:
+    text = engine.transcribe(audio)
+    if text.strip() or len(audio) > _RETRY_MAX_SECONDS * SAMPLE_RATE:
+        return text
+    np = engine.np
+    bounds = _speech_bounds(np, audio)
+    if not bounds:
+        return text
+    start, end, floor = bounds
+    rng = np.random.default_rng(0)
+
+    def quiet(seconds: float):  # the same kind of background the mic recorded
+        return (rng.standard_normal(int(seconds * SAMPLE_RATE)) * floor).astype(np.float32)
+
+    speech = audio[start:end]
+    for lead, tail in _RETRY_SHAPES:
+        before = audio[max(0, start - int(lead * SAMPLE_RATE)):start]
+        after = audio[end:end + int(tail * SAMPLE_RATE)]
+        clip = np.concatenate(
+            [quiet(max(0.0, lead - len(before) / SAMPLE_RATE)), before, speech, after,
+             quiet(max(0.0, tail - len(after) / SAMPLE_RATE))]
+        )
+        retry = engine.transcribe(clip)
+        if retry.strip():
+            _log(f"retried a short clip with lead {lead}s, tail {tail}s")
+            return retry
+    return ""
+
+
 _engine: _Moonshine | None = None
 _engine_lock = threading.Lock()
 _load_ms = 0
@@ -202,6 +250,11 @@ def get_engine() -> _Moonshine:
             t = time.perf_counter()
             try:
                 _engine = _Moonshine()
+                try:  # one throwaway run, so the first real question doesn't pay for ONNX's lazy setup
+                    np = _engine.np
+                    _engine.transcribe((np.random.default_rng(1).standard_normal(SAMPLE_RATE) * 0.01).astype(np.float32))
+                except Exception:
+                    pass
             except Exception as e:
                 _load_error = (time.monotonic(), f"{type(e).__name__}: {e}")
                 raise
@@ -327,12 +380,21 @@ async def transcribe(wav: bytes) -> tuple[str, str]:
     if len(audio) < SAMPLE_RATE // 10 or float(abs(audio).max()) < 0.01:
         return "", "none"  # under 0.1 s, or silence
 
+    def done(text: str, engine: str, started: float) -> tuple[str, str]:
+        # Clip length and loudness, never the words, so "it didn't hear me" can be diagnosed from the logs.
+        _log(
+            f"{len(audio) / SAMPLE_RATE:.2f}s clip, peak {float(abs(audio).max()):.2f} -> "
+            f"{len(text)} chars via {engine} in {round((time.perf_counter() - started) * 1000)} ms"
+        )
+        return text, engine
+
+    started = time.perf_counter()
     if _local_enabled():
         try:
-            text = await asyncio.to_thread(lambda: get_engine().transcribe(audio))
-            return _tidy(text), "moonshine"
+            text = await asyncio.to_thread(lambda: _recognize(get_engine(), audio))
+            return done(_tidy(text), "moonshine", started)
         except Exception as e:
             _log(f"local engine failed: {type(e).__name__}: {e}")
     if not cloudflare_configured():
         raise SttUnavailable("speech-to-text engine failed and no fallback is configured")
-    return _tidy(await _transcribe_cloudflare(wav)), "cloudflare"
+    return done(_tidy(await _transcribe_cloudflare(wav)), "cloudflare", started)

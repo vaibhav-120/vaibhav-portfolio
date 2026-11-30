@@ -8,6 +8,9 @@ export default defineConfig({
   vite: {
     server: {
       proxy: { '/api': 'http://127.0.0.1:8000' },
+      // The Python virtual environment lives inside the project and holds thousands of
+      // files. Watching them exhausts Linux's file-watcher limit (ENOSPC) for no benefit.
+      watch: { ignored: ['**/.venv/**', '**/api/**', '**/evals/**', '**/__pycache__/**'] },
     },
   },
 });
