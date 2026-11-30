@@ -4,11 +4,13 @@ loads the voice, so nothing heavy can slow it down. Speech is made by api/tts.py
 POST /api/ask      {"question": str, "history": [...], "stream": bool}
   stream=true  (default) -> Server-Sent Events: ready, model, sentence, done, error
   stream=false           -> JSON {"answer": str, "model": str}  (used by the evals)
-GET  /api/health   -> {"ok": true, "models": [...]}   (?warm=1 also opens the Groq connection)
+POST /api/stt      audio/wav body (one spoken question) -> JSON {"text": str}
+GET  /api/health   -> {"ok": true, "models": [...]}   (?warm=1 also opens the Groq and speech-to-text connections)
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -20,11 +22,13 @@ from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
-from _lib import agent, ratelimit  # noqa: E402
+from _lib import agent, ratelimit, stt_lib  # noqa: E402
+from _lib.stt_routes import router as stt_router  # noqa: E402
 from _lib.tts_routes import router as tts_router  # noqa: E402
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(tts_router)
+app.include_router(stt_router)
 _requests_served = 0  # 0 on a freshly started (cold) instance
 
 
@@ -52,8 +56,8 @@ def _sse(event: str, data: dict) -> bytes:
 @app.get("/api/health")
 async def health(warm: int = 0):
     if warm:
-        await agent.warm_connection()
-    return {"ok": True, "models": agent.MODELS}
+        await asyncio.gather(agent.warm_connection(), stt_lib.warm_connection())
+    return {"ok": True, "models": agent.MODELS, "stt": stt_lib.available()}
 
 
 @app.post("/api/ask")

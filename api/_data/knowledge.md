@@ -27,7 +27,7 @@ Agentic RAG platform: a reusable framework for building document-grounded assist
 
 AI-powered LMS: live lectures where learners talk to an AI instructor by voice in real time over WebSockets, with live assessments that produce structured performance reports.
 
-This assistant: runs on his portfolio. The browser converts speech to text, a FastAPI backend calls a Groq-hosted model with automatic fallback to a second model, and Piper turns the answer into speech sentence by sentence so the reply starts before it's fully written. Visitors talk to it hands-free and can interrupt it at any time.
+This assistant: runs on his portfolio. The browser records the visitor's question and a Whisper speech-to-text model on the server turns it into text, so voice works the same in every browser. A FastAPI backend then calls a Groq-hosted model with automatic fallback to a second model, and Piper turns the answer into speech sentence by sentence so the reply starts before it's fully written. Visitors talk to it hands-free, one question after another.
 
 ## Skills
 Core: LangGraph, agentic AI, retrieval-augmented generation, voice AI, tool calling, LLM evals, blockchain, WebSockets, backend development.
