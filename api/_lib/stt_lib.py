@@ -4,9 +4,9 @@ The browser records one spoken question, encodes it as a short 16 kHz mono WAV
 clip, and posts it to /api/stt. This module turns the clip into text, so voice
 works the same in every browser and never touches the Web Speech API.
 
-Engine: Moonshine tiny, a small English speech model run on the server's CPU
+Engine: Moonshine base, a small English speech model run on the server's CPU
 with onnxruntime (already installed for Piper). A short question takes about
-0.1 s, against 1.5 s or more for a hosted Whisper. The int8 model is ~28 MB and
+0.1 s, against 1.5 s or more for a hosted Whisper. The int8 model is ~63 MB and
 ships inside the function (api/_data/stt/), so nothing is downloaded at runtime
 unless those files are missing.
 
@@ -36,9 +36,10 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "_data" / "stt"
 CACHE_DIR = Path(os.environ.get("STT_CACHE_DIR", "/tmp/moonshine"))
 MODEL_BASE_URL = os.environ.get(
     "STT_MODEL_BASE_URL",
-    "https://huggingface.co/UsefulSensors/moonshine/resolve/main/onnx/merged/tiny/quantized",
+    "https://huggingface.co/onnx-community/moonshine-base-ONNX/resolve/main/onnx",
 )
 MODEL_FILES = ("encoder_model.onnx", "decoder_model_merged.onnx")
+_REMOTE_NAMES = {"encoder_model.onnx": "encoder_model_int8.onnx", "decoder_model_merged.onnx": "decoder_model_merged_int8.onnx"}
 
 # Cloudflare fallback
 CF_MODEL = "@cf/openai/whisper-large-v3-turbo"
@@ -87,7 +88,7 @@ def available() -> bool:
     return _local_enabled() or cloudflare_configured()
 
 
-# ---- Local engine: Moonshine tiny -------------------------------------------------
+# ---- Local engine: Moonshine base -------------------------------------------------
 
 
 def _model_paths() -> tuple[Path, Path]:
@@ -101,7 +102,7 @@ def _model_paths() -> tuple[Path, Path]:
             continue
         tmp = dest.with_suffix(dest.suffix + ".part")
         _log(f"downloading {name}")
-        with httpx.stream("GET", f"{MODEL_BASE_URL}/{name}", follow_redirects=True, timeout=60) as r:
+        with httpx.stream("GET", f"{MODEL_BASE_URL}/{_REMOTE_NAMES[name]}", follow_redirects=True, timeout=60) as r:
             r.raise_for_status()
             with open(tmp, "wb") as f:
                 for chunk in r.iter_bytes(1 << 20):
@@ -111,8 +112,9 @@ def _model_paths() -> tuple[Path, Path]:
 
 
 class _Moonshine:
-    # Moonshine tiny: 6 decoder layers, 8 key/value heads of size 36.
-    LAYERS, HEADS, HEAD_DIM = 6, 8, 36
+    # Layer, head and head-size counts are read from the model, so tiny (6, 8, 36) and
+    # base (8, 8, 52) both work.
+    LAYERS, HEADS, HEAD_DIM = 8, 8, 52
     START, EOS = 1, 2
 
     def __init__(self) -> None:
@@ -130,6 +132,9 @@ class _Moonshine:
         self.dec = ort.InferenceSession(str(dec_path), opts, providers=providers)
         self.enc_names = {i.name for i in self.enc.get_inputs()}
         self.dec_names = {i.name for i in self.dec.get_inputs()}
+        kv = [i for i in self.dec.get_inputs() if i.name.startswith("past_key_values.")]
+        self.LAYERS = len({i.name.split(".")[1] for i in kv})
+        self.HEADS, self.HEAD_DIM = int(kv[0].shape[1]), int(kv[0].shape[3])
         self.vocab: list[str] = json.loads((DATA_DIR / "vocab.json").read_text(encoding="utf-8"))
         self.lock = threading.Lock()
 
